@@ -93,6 +93,8 @@ const getRequiredDirectStaffCount = (childCount) => {
 const isManager = (role) => ['管理者', '管理者兼児発管', '管理者兼児童指導員'].includes(role);
 const isJihatsukanri = (role) => ['児発管', '管理者兼児発管'].includes(role);
 const isDirectStaff = (role) => ['児童指導員', '指導員', '専門職', '管理者兼児童指導員'].includes(role);
+const isPartTimeEmployment = (employmentType) => typeof employmentType === 'string' && employmentType.startsWith('parttime_');
+const canAssignToMultipleOffices = ({ role, employmentType }) => isManager(role) || isPartTimeEmployment(employmentType);
 
 const calculateFTE = (monthlyHours, weeklyStandardHours, isFullTime, isDedicated) => {
   if (isFullTime && isDedicated) return 1.0;
@@ -457,6 +459,12 @@ export default function HoukagoDayServiceStaffChecker() {
     }).filter(Boolean);
   };
 
+  const getAssignedOfficesForStaff = (staffId) => {
+    return offices.filter(office =>
+      (office.assignments || []).some(assignment => assignment.staffId === staffId)
+    );
+  };
+
   const getOtherOfficeShiftsForStaff = (staffId, dateKey, excludeOfficeId) => {
     const otherOffices = [];
     offices.forEach(office => {
@@ -671,11 +679,24 @@ export default function HoukagoDayServiceStaffChecker() {
   const handleAssignStaff = async () => {
     if (!assignForm.staffId || !selectedOffice) return;
 
+    const targetStaff = staffList.find(s => s.id === assignForm.staffId);
+    if (!targetStaff) {
+      alert('職員情報が見つかりません');
+      return;
+    }
+
     const current = selectedOffice.assignments || [];
     if (current.some(a => a.staffId === assignForm.staffId)) {
       alert('この職員は既に配属されています');
       return;
     }
+
+    const assignedOffices = getAssignedOfficesForStaff(assignForm.staffId);
+    const isMultiOfficeAllowed = canAssignToMultipleOffices({
+      role: assignForm.role,
+      employmentType: targetStaff.employmentType
+    });
+    const needsAutoMove = !isMultiOfficeAllowed && assignedOffices.some(office => office.id !== selectedOfficeId);
 
     const newAssignments = [...current, {
       staffId: assignForm.staffId,
@@ -684,9 +705,22 @@ export default function HoukagoDayServiceStaffChecker() {
     }];
 
     try {
+      if (needsAutoMove) {
+        const updateTargets = assignedOffices
+          .filter(office => office.id !== selectedOfficeId)
+          .map(office => {
+            const filteredAssignments = (office.assignments || []).filter(a => a.staffId !== assignForm.staffId);
+            return updateDoc(doc(db, OFFICE_COLLECTION, office.id), { assignments: filteredAssignments });
+          });
+        await Promise.all(updateTargets);
+      }
+
       await updateDoc(doc(db, OFFICE_COLLECTION, selectedOfficeId), { assignments: newAssignments });
       setShowAssignModal(false);
       setAssignForm({ staffId: '', role: '指導員', assignmentType: 'dedicated' });
+      if (needsAutoMove) {
+        alert('対象外職員のため、他事業所の配属を解除して現在の事業所へ移動しました');
+      }
     } catch (error) {
       console.error('Error assigning staff:', error);
       alert('配属の保存に失敗しました');
@@ -1406,8 +1440,17 @@ export default function HoukagoDayServiceStaffChecker() {
                     <option value="">選択してください</option>
                     {staffList.filter(s => {
                       const office = offices.find(o => o.id === selectedOfficeId);
-                      const assigned = office?.assignments || [];
-                      return !assigned.some(a => a.staffId === s.id);
+                      const currentAssignments = office?.assignments || [];
+                      if (currentAssignments.some(a => a.staffId === s.id)) return false;
+
+                      const assignedOffices = getAssignedOfficesForStaff(s.id);
+                      const isMultiOfficeAllowed = canAssignToMultipleOffices({
+                        role: assignForm.role,
+                        employmentType: s.employmentType
+                      });
+
+                      if (isMultiOfficeAllowed) return true;
+                      return assignedOffices.length === 0;
                     }).map(s => (
                       <option key={s.id} value={s.id}>{s.name}</option>
                     ))}
