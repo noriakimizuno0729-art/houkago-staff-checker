@@ -37,11 +37,14 @@ const QUALIFICATIONS = [
 const ROLES = [
   '管理者',
   '管理者兼児発管',
+  '管理者兼専門職',
   '児発管',
   '児童指導員',
+  '保育士',
   '指導員',
   '専門職',
-  '管理者兼児童指導員'
+  '管理者兼児童指導員',
+  'なし（ドライバー専従）'
 ];
 
 const EMPLOYMENT_TYPES = [
@@ -68,12 +71,18 @@ const PT_ETC_QUALIFICATIONS = ['理学療法士', '作業療法士', '言語聴�
 
 // 加配加算単位（令和6年度改定）
 const KAHAI_UNITS = {
-  'PT等_常勤専従': 187,
-  'PT等_常勤換算': 125,
-  '児指等_常勤専従_5年以上': 155,
-  '児指等_常勤専従_5年未満': 123,
-  '児指等_常勤換算_5年以上': 103,
-  '児指等_常勤換算_5年未満': 82
+  'A_常勤専従_5年以上': 187,
+  'A_常勤専従_5年未満': 152,
+  'A_常勤換算_5年以上': 123,
+  'A_常勤換算_5年未満': 107,
+  'B_常勤専従_5年以上': 155,
+  'B_常勤専従_5年未満': 123,
+  'B_常勤換算_5年以上': 103,
+  'B_常勤換算_5年未満': 82,
+  'C_常勤専従_5年以上': 75,
+  'C_常勤専従_5年未満': 59,
+  'C_常勤換算_5年以上': 49,
+  'C_常勤換算_5年未満': 43
 };
 
 // ============================================
@@ -90,10 +99,11 @@ const getRequiredDirectStaffCount = (childCount) => {
   return 2 + Math.ceil((childCount - 10) / 5);
 };
 
-const isManager = (role) => ['管理者', '管理者兼児発管', '管理者兼児童指導員'].includes(role);
+const isManager = (role) => ['管理者', '管理者兼児発管', '管理者兼児童指導員', '管理者兼専門職'].includes(role);
 const isJihatsukanri = (role) => ['児発管', '管理者兼児発管'].includes(role);
-const isDirectStaff = (role) => ['児童指導員', '指導員', '専門職', '管理者兼児童指導員'].includes(role);
+const isDirectStaff = (role) => ['児童指導員', '保育士', '指導員', '専門職', '管理者兼児童指導員', '管理者兼専門職'].includes(role);
 const isPartTimeEmployment = (employmentType) => typeof employmentType === 'string' && employmentType.startsWith('parttime_');
+const normalizeName = (name) => (name || '').replace(/\s+/g, '').trim();
 const canAssignToMultipleOffices = ({ role, employmentType }) => isManager(role) || isPartTimeEmployment(employmentType);
 
 const calculateFTE = (monthlyHours, weeklyStandardHours, isFullTime, isDedicated) => {
@@ -244,17 +254,18 @@ const classifyKahaiStaff = (staff) => {
   if (!isPTetc && !isJihoiku) return null;
 
   const type = isPTetc ? 'PT等' : '児指等';
+  const unitCategory = isPTetc ? 'A' : (staff.role === '保育士' ? 'C' : 'B');
   const isFullTimeDedicated = staff.isFullTime && staff.employmentDedicated;
   const employmentType = isFullTimeDedicated ? '常勤専従' : '常勤換算';
   const has5YearsExp = qualifications.includes('児童指導員（5年以上）');
   const experience = has5YearsExp ? '5年以上' : '5年未満';
-
-  let unitKey = type === 'PT等' ? `PT等_${employmentType}` : `児指等_${employmentType}_${experience}`;
+  const unitKey = `${unitCategory}_${employmentType}_${experience}`;
 
   return {
     type,
+    unitCategory,
     employmentType,
-    experience: type === '児指等' ? experience : null,
+    experience,
     units: KAHAI_UNITS[unitKey] || 0,
     unitKey
   };
@@ -334,7 +345,7 @@ export default function HoukagoDayServiceStaffChecker() {
   const [editingOffice, setEditingOffice] = useState(null);
 
   const [staffForm, setStaffForm] = useState({
-    name: '', qualifications: [], employmentType: 'fulltime_dedicated', yearsOfService: 0, hasWelfareExperience: false
+    name: '', qualifications: [], employmentType: 'fulltime_dedicated', yearsOfService: 0, hasWelfareExperience: false, isDriver: false
   });
 
   const [officeForm, setOfficeForm] = useState({ name: '', weeklyStandardHours: 40 });
@@ -486,11 +497,39 @@ export default function HoukagoDayServiceStaffChecker() {
     const officeShifts = shifts[`${officeId}_${selectedMonth}`] || {};
 
     assignedStaff.forEach(staff => {
+      if (isManager(staff.role)) return;
       const hoursHere = officeShifts[staff.id]?.[dateStr] || 0;
       if (hoursHere > 0) {
         const otherOffices = getOtherOfficeShiftsForStaff(staff.id, dateStr, officeId);
-        if (otherOffices.length > 0) {
-          duplicates.push({ staffId: staff.id, staffName: staff.name, otherOffices });
+        const sameNameOffices = [];
+        offices.forEach(otherOffice => {
+          if (otherOffice.id === officeId) return;
+          const officeShiftKey = `${otherOffice.id}_${selectedMonth}`;
+          const targetShifts = shifts[officeShiftKey] || {};
+          const sameNameAssigned = getAssignedStaff(otherOffice).filter(otherStaff =>
+            normalizeName(otherStaff.name) !== '' &&
+            normalizeName(otherStaff.name) === normalizeName(staff.name) &&
+            otherStaff.id !== staff.id &&
+            (targetShifts[otherStaff.id]?.[dateStr] || 0) > 0
+          );
+          if (sameNameAssigned.length > 0) {
+            sameNameOffices.push({
+              officeId: otherOffice.id,
+              officeName: otherOffice.name,
+              hours: targetShifts[sameNameAssigned[0].id][dateStr]
+            });
+          }
+        });
+
+        const mergedOffices = [...otherOffices];
+        sameNameOffices.forEach(dup => {
+          if (!mergedOffices.some(existing => existing.officeId === dup.officeId)) {
+            mergedOffices.push(dup);
+          }
+        });
+
+        if (mergedOffices.length > 0) {
+          duplicates.push({ staffId: staff.id, staffName: staff.name, otherOffices: mergedOffices });
         }
       }
     });
@@ -608,7 +647,7 @@ export default function HoukagoDayServiceStaffChecker() {
 
       setShowStaffModal(false);
       setEditingStaff(null);
-      setStaffForm({ name: '', qualifications: [], employmentType: 'fulltime_dedicated', yearsOfService: 0, hasWelfareExperience: false });
+      setStaffForm({ name: '', qualifications: [], employmentType: 'fulltime_dedicated', yearsOfService: 0, hasWelfareExperience: false, isDriver: false });
     } catch (error) {
       console.error('Error saving staff:', error);
       alert('職員の保存に失敗しました');
@@ -979,7 +1018,7 @@ export default function HoukagoDayServiceStaffChecker() {
                             return (
                               <tr key={staff.id} className="hover:bg-gray-50">
                                 <td className="sticky left-0 bg-white px-3 py-2 border-b z-10">
-                                  <div className="font-medium text-sm">{staff.name}</div>
+                                  <div className="font-medium text-sm">{staff.name} {staff.isDriver ? '🚗' : ''}</div>
                                   <div className="text-xs text-gray-500">{empType?.label}</div>
                                 </td>
                                 <td className="sticky left-[100px] bg-white px-3 py-2 border-b z-10 text-xs">{staff.role}</td>
@@ -1210,7 +1249,7 @@ export default function HoukagoDayServiceStaffChecker() {
             <div>
               <div className="flex justify-between items-center mb-4 pb-4 border-b">
                 <h2 className="text-lg font-medium">職員一覧（全事業所共通）</h2>
-                <button onClick={() => { setEditingStaff(null); setStaffForm({ name: '', qualifications: [], employmentType: 'fulltime_dedicated', yearsOfService: 0, hasWelfareExperience: false }); setShowStaffModal(true); }} className="px-4 py-2 bg-indigo-500 text-white rounded-lg text-sm hover:bg-indigo-600">
+                <button onClick={() => { setEditingStaff(null); setStaffForm({ name: '', qualifications: [], employmentType: 'fulltime_dedicated', yearsOfService: 0, hasWelfareExperience: false, isDriver: false }); setShowStaffModal(true); }} className="px-4 py-2 bg-indigo-500 text-white rounded-lg text-sm hover:bg-indigo-600">
                   ＋ 職員を追加
                 </button>
               </div>
@@ -1233,7 +1272,7 @@ export default function HoukagoDayServiceStaffChecker() {
                         const empType = EMPLOYMENT_TYPES.find(e => e.id === staff.employmentType);
                         return (
                           <tr key={staff.id} className="border-t hover:bg-gray-50">
-                            <td className="px-4 py-3 font-medium">{staff.name}</td>
+                            <td className="px-4 py-3 font-medium">{staff.name} {staff.isDriver ? '🚗' : ''}</td>
                             <td className="px-4 py-3">
                               <span className={`px-2 py-1 rounded text-xs ${empType?.isFullTime ? 'bg-blue-100 text-blue-800' : 'bg-gray-100 text-gray-800'}`}>
                                 {empType?.label}
@@ -1306,7 +1345,7 @@ export default function HoukagoDayServiceStaffChecker() {
                                 if (!staff) return null;
                                 return (
                                   <tr key={a.staffId} className="border-t">
-                                    <td className="px-3 py-2">{staff.name}</td>
+                                    <td className="px-3 py-2">{staff.name} {staff.isDriver ? '🚗' : ''}</td>
                                     <td className="px-3 py-2">
                                       <select value={a.role} onChange={(e) => { setSelectedOfficeId(office.id); handleUpdateAssignment(a.staffId, 'role', e.target.value); }} className="text-sm border rounded px-2 py-1">
                                         {ROLES.map(r => <option key={r} value={r}>{r}</option>)}
@@ -1381,10 +1420,14 @@ export default function HoukagoDayServiceStaffChecker() {
                   <label className="block text-sm font-medium text-gray-700 mb-1">勤続年数</label>
                   <input type="number" min="0" value={staffForm.yearsOfService} onChange={(e) => setStaffForm({ ...staffForm, yearsOfService: Number(e.target.value) })} className="w-full px-3 py-2 border rounded-lg" />
                 </div>
-                <div className="flex items-center">
+                <div className="space-y-2">
                   <label className="flex items-center gap-2 cursor-pointer">
                     <input type="checkbox" checked={staffForm.hasWelfareExperience} onChange={(e) => setStaffForm({ ...staffForm, hasWelfareExperience: e.target.checked })} className="rounded text-indigo-600" />
                     <span className="text-sm">障害福祉サービス経験者</span>
+                  </label>
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input type="checkbox" checked={!!staffForm.isDriver} onChange={(e) => setStaffForm({ ...staffForm, isDriver: e.target.checked })} className="rounded text-indigo-600" />
+                    <span className="text-sm">ドライバー（送迎担当）</span>
                   </label>
                 </div>
               </div>
