@@ -37,6 +37,7 @@ const QUALIFICATIONS = [
 const ROLES = [
   '管理者',
   '管理者兼児発管',
+  '管理者兼保育士',
   '管理者兼専門職',
   '児発管',
   '児童指導員',
@@ -99,9 +100,9 @@ const getRequiredDirectStaffCount = (childCount) => {
   return 2 + Math.ceil((childCount - 10) / 5);
 };
 
-const isManager = (role) => ['管理者', '管理者兼児発管', '管理者兼児童指導員', '管理者兼専門職'].includes(role);
+const isManager = (role) => ['管理者', '管理者兼児発管', '管理者兼児童指導員', '管理者兼専門職', '管理者兼保育士'].includes(role);
 const isJihatsukanri = (role) => ['児発管', '管理者兼児発管'].includes(role);
-const isDirectStaff = (role) => ['児童指導員', '保育士', '指導員', '専門職', '管理者兼児童指導員', '管理者兼専門職'].includes(role);
+const isDirectStaff = (role) => ['児童指導員', '保育士', '指導員', '専門職', '管理者兼児童指導員', '管理者兼専門職', '管理者兼保育士'].includes(role);
 const isPartTimeEmployment = (employmentType) => typeof employmentType === 'string' && employmentType.startsWith('parttime_');
 const normalizeName = (name) => (name || '').replace(/\s+/g, '').trim();
 const canAssignToMultipleOffices = ({ role, employmentType }) => isManager(role) || isPartTimeEmployment(employmentType);
@@ -326,6 +327,7 @@ export default function HoukagoDayServiceStaffChecker() {
 
   // シフト（Firestoreから取得）
   const [shifts, setShifts] = useState({});
+  const [monthConfigs, setMonthConfigs] = useState({});
 
   // 現在の月
   const currentMonth = (() => {
@@ -394,14 +396,27 @@ export default function HoukagoDayServiceStaffChecker() {
     const shiftDocId = `${selectedOfficeId}_${selectedMonth}`;
     const unsub = onSnapshot(doc(db, SHIFT_COLLECTION, shiftDocId), (snapshot) => {
       if (snapshot.exists()) {
+        const snapData = snapshot.data();
         setShifts(prev => ({
           ...prev,
-          [shiftDocId]: snapshot.data().data || {}
+          [shiftDocId]: snapData.data || {}
+        }));
+        setMonthConfigs(prev => ({
+          ...prev,
+          [shiftDocId]: {
+            assignments: snapData.monthlyAssignments || [],
+            locked: !!snapData.locked,
+            lockedAt: snapData.lockedAt || null
+          }
         }));
       } else {
         setShifts(prev => ({
           ...prev,
           [shiftDocId]: {}
+        }));
+        setMonthConfigs(prev => ({
+          ...prev,
+          [shiftDocId]: { assignments: [], locked: false, lockedAt: null }
         }));
       }
     }, (error) => {
@@ -419,9 +434,18 @@ export default function HoukagoDayServiceStaffChecker() {
       const shiftDocId = `${office.id}_${selectedMonth}`;
       return onSnapshot(doc(db, SHIFT_COLLECTION, shiftDocId), (snapshot) => {
         if (snapshot.exists()) {
+          const snapData = snapshot.data();
           setShifts(prev => ({
             ...prev,
-            [shiftDocId]: snapshot.data().data || {}
+            [shiftDocId]: snapData.data || {}
+          }));
+          setMonthConfigs(prev => ({
+            ...prev,
+            [shiftDocId]: {
+              assignments: snapData.monthlyAssignments || [],
+              locked: !!snapData.locked,
+              lockedAt: snapData.lockedAt || null
+            }
           }));
         }
       });
@@ -433,6 +457,8 @@ export default function HoukagoDayServiceStaffChecker() {
   const selectedOffice = offices.find(o => o.id === selectedOfficeId);
   const shiftKey = `${selectedOfficeId}_${selectedMonth}`;
   const currentShifts = shifts[shiftKey] || {};
+  const currentMonthConfig = monthConfigs[shiftKey] || { assignments: [], locked: false, lockedAt: null };
+  const isMonthLocked = !!currentMonthConfig.locked;
 
   // ============================================
   // ヘルパー関数
@@ -454,14 +480,57 @@ export default function HoukagoDayServiceStaffChecker() {
     return dow === 0 || dow === 6;
   };
 
+  const buildDefaultMonthlyAssignments = (officeId) => {
+    const office = offices.find(o => o.id === officeId);
+    if (!office) return [];
+    return (office.assignments || []).map((assignment) => {
+      const staff = staffList.find(s => s.id === assignment.staffId);
+      return {
+        staffId: assignment.staffId,
+        role: assignment.role,
+        assignmentType: assignment.assignmentType,
+        employmentType: staff?.employmentType || 'fulltime_dedicated'
+      };
+    });
+  };
+
+  const getMonthlyAssignments = (officeId) => {
+    const configKey = `${officeId}_${selectedMonth}`;
+    const baseAssignments = buildDefaultMonthlyAssignments(officeId);
+    const savedAssignments = monthConfigs[configKey]?.assignments || [];
+    if (savedAssignments.length === 0) return baseAssignments;
+
+    const savedMap = new Map(savedAssignments.map(a => [a.staffId, a]));
+    return baseAssignments.map((assignment) => ({
+      ...assignment,
+      ...(savedMap.get(assignment.staffId) || {})
+    }));
+  };
+
+  const saveShiftDocument = async (officeId, month, partial = {}) => {
+    const key = `${officeId}_${month}`;
+    const existingConfig = monthConfigs[key] || {};
+    await setDoc(doc(db, SHIFT_COLLECTION, key), {
+      officeId,
+      month,
+      data: partial.data ?? (shifts[key] || {}),
+      monthlyAssignments: partial.monthlyAssignments ?? existingConfig.assignments ?? getMonthlyAssignments(officeId),
+      locked: partial.locked ?? existingConfig.locked ?? false,
+      lockedAt: partial.lockedAt ?? existingConfig.lockedAt ?? null
+    });
+  };
+
   const getAssignedStaff = (office) => {
     if (!office) return [];
-    return (office.assignments || []).map(assignment => {
+    const monthlyAssignments = getMonthlyAssignments(office.id);
+    return monthlyAssignments.map(assignment => {
       const staff = staffList.find(s => s.id === assignment.staffId);
       if (!staff) return null;
-      const empType = EMPLOYMENT_TYPES.find(e => e.id === staff.employmentType) || EMPLOYMENT_TYPES[0];
+      const effectiveEmploymentType = assignment.employmentType || staff.employmentType;
+      const empType = EMPLOYMENT_TYPES.find(e => e.id === effectiveEmploymentType) || EMPLOYMENT_TYPES[0];
       return {
         ...staff,
+        employmentType: effectiveEmploymentType,
         role: assignment.role,
         assignmentType: assignment.assignmentType,
         isFullTime: empType.isFullTime,
@@ -589,15 +658,15 @@ export default function HoukagoDayServiceStaffChecker() {
     }
 
     return { results, errorDays, warningDays, okDays, totalDays: results.length };
-  }, [selectedOfficeId, selectedMonth, shifts, childCount, offices, staffList]);
+  }, [selectedOfficeId, selectedMonth, shifts, childCount, offices, staffList, monthConfigs]);
 
   // ============================================
   // イベントハンドラ（Firebase連携）
   // ============================================
 
   const handleShiftChange = async (staffId, day, hours) => {
+    if (isMonthLocked) return;
     const dateKey = `${selectedMonth}-${String(day).padStart(2, '0')}`;
-    const shiftDocId = `${selectedOfficeId}_${selectedMonth}`;
 
     // ローカル状態を先に更新（即時反映）
     const newShifts = { ...shifts };
@@ -613,14 +682,87 @@ export default function HoukagoDayServiceStaffChecker() {
 
     // Firestoreに保存
     try {
-      await setDoc(doc(db, SHIFT_COLLECTION, shiftDocId), {
-        officeId: selectedOfficeId,
-        month: selectedMonth,
-        data: newShifts[shiftKey]
+      await saveShiftDocument(selectedOfficeId, selectedMonth, {
+        data: newShifts[shiftKey],
+        monthlyAssignments: getMonthlyAssignments(selectedOfficeId)
       });
     } catch (error) {
       console.error('Error updating shift:', error);
       alert('シフトの保存に失敗しました');
+    }
+  };
+
+  const handleUpdateMonthlyAssignment = async (staffId, field, value) => {
+    if (!selectedOfficeId || isMonthLocked) return;
+    const key = `${selectedOfficeId}_${selectedMonth}`;
+    const currentAssignments = getMonthlyAssignments(selectedOfficeId);
+    const updatedAssignments = currentAssignments.map((assignment) =>
+      assignment.staffId === staffId ? { ...assignment, [field]: value } : assignment
+    );
+
+    setMonthConfigs(prev => ({
+      ...prev,
+      [key]: {
+        assignments: updatedAssignments,
+        locked: !!prev[key]?.locked,
+        lockedAt: prev[key]?.lockedAt || null
+      }
+    }));
+
+    try {
+      await saveShiftDocument(selectedOfficeId, selectedMonth, {
+        monthlyAssignments: updatedAssignments
+      });
+    } catch (error) {
+      console.error('Error updating monthly assignment:', error);
+      alert('月別設定の保存に失敗しました');
+    }
+  };
+
+  const handleConfirmMonthSnapshot = async () => {
+    if (!selectedOfficeId) return;
+    const key = `${selectedOfficeId}_${selectedMonth}`;
+    const assignments = getMonthlyAssignments(selectedOfficeId);
+    const lockedAt = new Date().toISOString();
+
+    setMonthConfigs(prev => ({
+      ...prev,
+      [key]: { assignments, locked: true, lockedAt }
+    }));
+
+    try {
+      await saveShiftDocument(selectedOfficeId, selectedMonth, {
+        monthlyAssignments: assignments,
+        locked: true,
+        lockedAt
+      });
+      alert('この月を確定しました。取り消すまで編集できません。');
+    } catch (error) {
+      console.error('Error confirming month snapshot:', error);
+      alert('月次確定の保存に失敗しました');
+    }
+  };
+
+  const handleUnconfirmMonthSnapshot = async () => {
+    if (!selectedOfficeId) return;
+    const key = `${selectedOfficeId}_${selectedMonth}`;
+    const assignments = getMonthlyAssignments(selectedOfficeId);
+
+    setMonthConfigs(prev => ({
+      ...prev,
+      [key]: { assignments, locked: false, lockedAt: null }
+    }));
+
+    try {
+      await saveShiftDocument(selectedOfficeId, selectedMonth, {
+        monthlyAssignments: assignments,
+        locked: false,
+        lockedAt: null
+      });
+      alert('月次確定を取り消しました。再編集できます。');
+    } catch (error) {
+      console.error('Error unconfirming month snapshot:', error);
+      alert('月次確定の取り消しに失敗しました');
     }
   };
 
@@ -755,6 +897,25 @@ export default function HoukagoDayServiceStaffChecker() {
       }
 
       await updateDoc(doc(db, OFFICE_COLLECTION, selectedOfficeId), { assignments: newAssignments });
+      const monthlyAssignments = [
+        ...getMonthlyAssignments(selectedOfficeId),
+        {
+          staffId: assignForm.staffId,
+          role: assignForm.role,
+          assignmentType: assignForm.assignmentType,
+          employmentType: targetStaff.employmentType || 'fulltime_dedicated'
+        }
+      ];
+      const key = `${selectedOfficeId}_${selectedMonth}`;
+      setMonthConfigs(prev => ({
+        ...prev,
+        [key]: {
+          assignments: monthlyAssignments,
+          locked: !!prev[key]?.locked,
+          lockedAt: prev[key]?.lockedAt || null
+        }
+      }));
+      await saveShiftDocument(selectedOfficeId, selectedMonth, { monthlyAssignments });
       setShowAssignModal(false);
       setAssignForm({ staffId: '', role: '指導員', assignmentType: 'dedicated' });
       if (needsAutoMove) {
@@ -771,6 +932,17 @@ export default function HoukagoDayServiceStaffChecker() {
     const newAssignments = (selectedOffice.assignments || []).filter(a => a.staffId !== staffId);
     try {
       await updateDoc(doc(db, OFFICE_COLLECTION, selectedOfficeId), { assignments: newAssignments });
+      const monthlyAssignments = getMonthlyAssignments(selectedOfficeId).filter(a => a.staffId !== staffId);
+      const key = `${selectedOfficeId}_${selectedMonth}`;
+      setMonthConfigs(prev => ({
+        ...prev,
+        [key]: {
+          assignments: monthlyAssignments,
+          locked: !!prev[key]?.locked,
+          lockedAt: prev[key]?.lockedAt || null
+        }
+      }));
+      await saveShiftDocument(selectedOfficeId, selectedMonth, { monthlyAssignments });
     } catch (error) {
       console.error('Error unassigning staff:', error);
       alert('配属解除に失敗しました');
@@ -951,8 +1123,26 @@ export default function HoukagoDayServiceStaffChecker() {
                   <input type="number" min="1" max="50" value={childCount} onChange={(e) => setChildCount(Number(e.target.value))} className="w-20 px-3 py-2 border rounded-lg text-sm" />
                   <span className="text-sm text-gray-500">名</span>
                 </div>
+                <div className="flex items-center gap-2">
+                  {isMonthLocked ? (
+                    <button onClick={handleUnconfirmMonthSnapshot} className="px-4 py-2 bg-amber-500 text-white rounded-lg text-sm hover:bg-amber-600">
+                      この月の確定を取り消し
+                    </button>
+                  ) : (
+                    <button onClick={handleConfirmMonthSnapshot} className="px-4 py-2 bg-emerald-600 text-white rounded-lg text-sm hover:bg-emerald-700">
+                      この月を確定
+                    </button>
+                  )}
+                  <span className={`text-xs ${isMonthLocked ? 'text-amber-700' : 'text-gray-500'}`}>
+                    {isMonthLocked ? '確定済み: 役割・雇用区分・勤務時間はロック中' : '未確定: 編集内容は月別ドラフトとして保存'}
+                  </span>
+                </div>
                 {selectedOffice && (
-                  <button onClick={() => setShowAssignModal(true)} className="px-4 py-2 bg-indigo-500 text-white rounded-lg text-sm hover:bg-indigo-600">
+                  <button
+                    onClick={() => setShowAssignModal(true)}
+                    disabled={isMonthLocked}
+                    className="px-4 py-2 bg-indigo-500 text-white rounded-lg text-sm hover:bg-indigo-600 disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
                     ＋ 職員を配属
                   </button>
                 )}
@@ -987,7 +1177,8 @@ export default function HoukagoDayServiceStaffChecker() {
                         <thead>
                           <tr className="bg-gray-50">
                             <th className="sticky left-0 bg-gray-50 px-3 py-2 text-left font-medium text-gray-700 border-b z-10 min-w-[100px]">職員名</th>
-                            <th className="sticky left-[100px] bg-gray-50 px-3 py-2 text-left font-medium text-gray-700 border-b z-10 min-w-[80px]">役職</th>
+                            <th className="sticky left-[100px] bg-gray-50 px-3 py-2 text-left font-medium text-gray-700 border-b z-10 min-w-[130px]">役職</th>
+                            <th className="sticky left-[230px] bg-gray-50 px-3 py-2 text-left font-medium text-gray-700 border-b z-10 min-w-[120px]">雇用区分</th>
                             {[...Array(getDaysInMonth())].map((_, i) => {
                               const day = i + 1;
                               const checkResult = getDailyCheckResult(day, selectedOfficeId);
@@ -1021,7 +1212,26 @@ export default function HoukagoDayServiceStaffChecker() {
                                   <div className="font-medium text-sm">{staff.name} {staff.isDriver ? '🚗' : ''}</div>
                                   <div className="text-xs text-gray-500">{empType?.label}</div>
                                 </td>
-                                <td className="sticky left-[100px] bg-white px-3 py-2 border-b z-10 text-xs">{staff.role}</td>
+                                <td className="sticky left-[100px] bg-white px-2 py-2 border-b z-10 text-xs">
+                                  <select
+                                    value={staff.role}
+                                    disabled={isMonthLocked}
+                                    onChange={(e) => handleUpdateMonthlyAssignment(staff.id, 'role', e.target.value)}
+                                    className="w-full text-xs border rounded px-1 py-1 disabled:opacity-50 disabled:cursor-not-allowed"
+                                  >
+                                    {ROLES.map(r => <option key={r} value={r}>{r}</option>)}
+                                  </select>
+                                </td>
+                                <td className="sticky left-[230px] bg-white px-2 py-2 border-b z-10 text-xs">
+                                  <select
+                                    value={staff.employmentType}
+                                    disabled={isMonthLocked}
+                                    onChange={(e) => handleUpdateMonthlyAssignment(staff.id, 'employmentType', e.target.value)}
+                                    className="w-full text-xs border rounded px-1 py-1 disabled:opacity-50 disabled:cursor-not-allowed"
+                                  >
+                                    {EMPLOYMENT_TYPES.map(e => <option key={e.id} value={e.id}>{e.label}</option>)}
+                                  </select>
+                                </td>
                                 {[...Array(getDaysInMonth())].map((_, i) => {
                                   const day = i + 1;
                                   const dateKey = `${selectedMonth}-${String(day).padStart(2, '0')}`;
@@ -1037,7 +1247,8 @@ export default function HoukagoDayServiceStaffChecker() {
                                           max="12"
                                           value={hours}
                                           onChange={(e) => handleShiftChange(staff.id, day, e.target.value)}
-                                          className={`w-10 px-1 py-1 text-center text-sm border rounded focus:ring-1 focus:ring-indigo-500 ${hasDuplicate ? 'border-yellow-500 bg-yellow-50' : ''}`}
+                                          disabled={isMonthLocked}
+                                          className={`w-10 px-1 py-1 text-center text-sm border rounded focus:ring-1 focus:ring-indigo-500 disabled:opacity-60 disabled:cursor-not-allowed ${hasDuplicate ? 'border-yellow-500 bg-yellow-50' : ''}`}
                                         />
                                         {hasDuplicate && <span className="absolute -top-1 -right-1 text-yellow-600 text-[10px]">⚠️</span>}
                                       </div>
